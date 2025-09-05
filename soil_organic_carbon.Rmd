@@ -1,0 +1,234 @@
+---
+title: "Summerschool hackathon"
+author: "Poshan Niraula"
+date: "2025-09-04"
+output:
+  pdf_document: default
+  html_document:
+    df_print: paged
+---
+
+# Soil Carbon Prediction using Random Forest
+*An analysis of predictive modeling for soil organic carbon*
+
+---
+
+## Overview
+
+This document presents an analysis of soil organic carbon prediction using embeddings from Google Earth Engine embeddings: 64-dimensional feature vectors developed by DeepMind’s AlphaEarth Foundations and environmental predictors. The analysis focuses on handling multicollinearity through correlation analysis and Variance Inflation Factor (VIF) assessment, followed by Random Forest modeling.
+
+## Setup and Data Loading
+
+```r
+# Load required libraries
+library(dplyr)
+library(corrplot)
+library(h2o)
+library(Metrics)
+library(car)
+library(reshape2)
+
+# Load the training dataset
+df <- read.csv("/path/to/OGHSummerSchool2025_train_dataset.csv")
+df_1 <- df |> select(!any_of(c("hackathon_id", "dataset_id")))
+```
+
+## 1. Correlation Analysis
+
+Understanding variable relationships is crucial for identifying multicollinearity issues.
+
+```r
+# Calculate correlation matrix with data cleaning
+cor_matrix <- df_1 %>%
+  select(where(is.numeric)) %>%
+  select(where(~ var(.x, na.rm = TRUE) > 0)) %>%  # Remove zero variance columns
+  cor(use = "complete.obs")
+
+# Handle any remaining NAs
+cor_matrix[is.na(cor_matrix)] <- 0
+
+# Create correlation heatmap
+if(!is.null(dev.list())) dev.off()
+n_vars <- ncol(cor_matrix)
+
+corrplot(cor_matrix, method = "color", type = "upper", 
+         order = "hclust", tl.cex = 0.1, tl.col = "black",
+         mar = c(0, 0, 2, 0))
+```
+It is clear from the correlation plot, there are some variable that are highly correlated, thus a dataframe was created to select them specifically. 
+
+### Highly Correlated Variable Pairs
+
+```r
+# Extract correlation pairs for analysis
+cor_matrix_upper <- cor_matrix
+cor_matrix_upper[lower.tri(cor_matrix_upper, diag = TRUE)] <- NA
+
+correlation_df <- cor_matrix_upper %>%
+  as.data.frame() %>%
+  mutate(variable1 = rownames(.)) %>%
+  melt(id.vars = "variable1", 
+       variable.name = "variable2", 
+       value.name = "correlation") %>%
+  filter(!is.na(correlation)) %>%
+  arrange(desc(abs(correlation)))
+
+head(correlation_df, 20)
+```
+
+## 2. Multicollinearity Assessment
+To assess the multicollinearity, **Variance Inflation Factor (VIF)** were computed. As it was seen from the above correlation dataframe, the embeddings are not highly correlated among themselves and also with the environmental variables. It was decided to compute the VIF only on the environmental variables.
+
+VIF is calculated as: **VIF = 1/(1-R²)**, where R² is from regressing that variable against all other predictors.
+
+### Removing Highly Correlated Variables
+
+```r
+# Prepare environmental variables (exclude embedding variables for now)
+only_env_variables <- df_1 |> select(-starts_with("A"))
+
+# Identify variables with correlation > 0.8
+high_corr_pairs <- correlation_df %>%
+  filter(abs(correlation) > 0.8) %>%
+  arrange(desc(abs(correlation)))
+
+print("Highly correlated variable pairs:")
+print(high_corr_pairs)
+
+# Extract unique variable names to remove
+vars_to_remove <- unique(c(high_corr_pairs$variable1, high_corr_pairs$variable2))
+print("Variables to remove due to high correlation:")
+print(vars_to_remove)
+```
+
+### VIF Calculation and Variable Selection
+
+```r
+# Create initial covariate list
+covars <- setdiff(names(only_env_variables), c("hzn_dep", "site_id", "soc", vars_to_remove))
+formula_str <- paste("soc ~", paste(covars, collapse = " + "))
+
+# Check for aliased coefficients
+alias_result <- alias(lm(as.formula(formula_str), data = df_1))
+
+if (!is.null(alias_result$Complete)) {
+  aliased_vars <- rownames(alias_result$Complete)
+  print("Aliased variables to remove:")
+  print(aliased_vars)
+  
+  # Remove aliased variables
+  covars <- setdiff(covars, aliased_vars)
+  formula_str <- paste("soc ~", paste(covars, collapse = " + "))
+  
+  # Fit model and calculate VIF
+  model <- lm(as.formula(formula_str), data = df_1)
+  vif_values <- vif(model)
+  print("VIF values:")
+  print(vif_values)
+} else {
+  print("No aliased variables found")
+}
+
+# Select variables with acceptable VIF (< 5)
+low_vif_vars <- names(vif_values[vif_values < 5])
+print("Variables with VIF < 5:")
+print(low_vif_vars)
+```
+
+## 3. Final Predictor Selection
+
+```r
+# Include embedding variables (A00-A63 columns)
+embedding_columns <- df_1 |> 
+  select(starts_with("A")) |>
+  select(-c("accum.ndvi_glad.landsat.seasconv_m_30m_s_YYYY0701_YYYY0831_eu_epsg.3035_v20240513",
+            "accum.ndwi_glad.landsat.seasconv.m.yearly_p50_30m_s_YYYY0101_YYYY1231_eu_epsg.3035_v20240513",
+            "accum.ndti_glad.landsat.seasconv.m.yearly_min_30m_s_YYYY0101_YYYY_eu_epsg.3035_v20240513",    
+            "accum.ndvi_glad.landsat.seasconv.m.yearly_p50_30m_s_YYYY0101_YYYY1231_eu_epsg.3035_v20240513")) |> 
+  names()
+
+# Final predictor set
+predictors <- c(low_vif_vars, embedding_columns, "hzn_dep")
+```
+
+## 4. Random Forest Modeling
+
+```r
+# Initialize H2O
+h2o.init()
+
+# Convert to H2O frame and split data
+h2o_df <- as.h2o(df_1)
+split <- h2o.splitFrame(h2o_df, ratios = 0.85, seed = 123)
+train <- split[[1]]
+test <- split[[2]]
+
+# Train Random Forest model
+rf_model <- h2o.randomForest(
+  y = "soc",
+  x = predictors,
+  training_frame = train,
+  validation_frame = test,
+  ntrees = 500,      # Number of trees
+  max_depth = 20,    # Maximum tree depth
+  seed = 123
+)
+```
+
+## 5. Model Evaluation
+
+### Training Performance
+
+```r
+# Out-of-bag performance
+oob_performance <- h2o.performance(rf_model, train = TRUE)
+print("Out-of-bag Performance:")
+print(oob_performance)
+
+# Test set performance
+test_performance <- h2o.performance(rf_model, test)
+print("Test Set Performance:")
+print(test_performance)
+```
+
+### Residual Analysis
+
+```r
+# Generate residual plot
+predictions <- h2o.predict(rf_model, train)
+actual <- as.vector(train$soc)
+predicted <- as.vector(predictions$predict)
+residuals <- actual - predicted
+
+plot(residuals, 
+     main = "Residual Plot - Random Forest Model",
+     ylab = "Residuals",
+     xlab = "Observation Index",
+     pch = 16, col = "steelblue", alpha = 0.6)
+abline(h = 0, col = "red", lty = 2, lwd = 2)
+grid(TRUE)
+```
+
+## 6. Final Predictions and Submission
+
+```r
+# Load test dataset and generate predictions
+test_df <- read.csv("/path/to/OGHSummerSchool2025_solution_public.csv")
+test.h2o <- as.h2o(test_df)
+test_results <- h2o.predict(rf_model, test.h2o) |> as.vector()
+
+# Prepare submission file
+submission <- test_df |> select(any_of("hackathon_id"))
+submission$soc <- test_results
+
+write.csv(submission, 'submission.csv', row.names = FALSE)
+```
+
+
+## Conclusion
+
+In this analysis multicollinearity was addressed before model fitting by using correlation analysis and VIF assessment. The Random Forest model effectively captures non-linear relationships in the soil carbon data while avoiding overfitting through out-of-bag validation.
+
+---
+
+*Analysis completed using R with h2o, corrplot, and car packages*
